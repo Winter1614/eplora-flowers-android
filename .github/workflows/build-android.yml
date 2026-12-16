@@ -12,7 +12,7 @@ permissions:
   contents: read
 
 jobs:
-  build-debug-apk:
+  build-apk:
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
@@ -49,20 +49,53 @@ jobs:
           test -f "$PROJECT_DIR/app/build.gradle.kts"
           echo "PROJECT_DIR=$PROJECT_DIR" >> "$GITHUB_ENV"
 
-      - name: Build debug APK
-        run: gradle --no-daemon --stacktrace -p "$PROJECT_DIR" :app:assembleDebug
-
-      - name: Verify APK exists
+      # Kunci rilis pribadi disimpan di GitHub Secrets (Settings > Secrets and variables > Actions):
+      #   ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD
+      # Panduan lengkap: PENANDATANGANAN.md di dalam source.zip.
+      - name: Prepare signing key
+        env:
+          KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
         run: |
-          APK="$PROJECT_DIR/app/build/outputs/apk/debug/app-debug.apk"
-          test -s "$APK"
-          ls -lh "$APK"
-          sha256sum "$APK"
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/eplora-release.jks"
+            test -s "$RUNNER_TEMP/eplora-release.jks"
+            echo "KEYSTORE_PATH=$RUNNER_TEMP/eplora-release.jks" >> "$GITHUB_ENV"
+            echo "SIGNING_MODE=Kunci rilis pribadi (GitHub Secrets)" >> "$GITHUB_ENV"
+          else
+            echo "::warning::Secret ANDROID_KEYSTORE_BASE64 belum diisi. APK ditandatangani dengan kunci tetap bawaan proyek (debug.keystore). Isi secret untuk memakai kunci rilis pribadi."
+            echo "SIGNING_MODE=Kunci tetap bawaan proyek (debug.keystore)" >> "$GITHUB_ENV"
+          fi
 
-      - name: Upload debug APK
+      - name: Build signed release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: gradle --no-daemon --stacktrace -p "$PROJECT_DIR" :app:assembleRelease
+
+      - name: Verify signature and collect APK
+        run: |
+          APK="$PROJECT_DIR/app/build/outputs/apk/release/app-release.apk"
+          test -s "$APK"
+          SDK="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
+          APKSIGNER="$(ls "$SDK"/build-tools/*/apksigner | sort -V | tail -1)"
+          "$APKSIGNER" verify --verbose "$APK"
+          CERT="$("$APKSIGNER" verify --print-certs "$APK" | grep -i 'SHA-256 digest' | head -1 | sed 's/.*: //')"
+          VERSION="$(grep -oP 'versionName = "\K[^"]+' "$PROJECT_DIR/app/build.gradle.kts")"
+          mkdir -p dist
+          cp "$APK" "dist/Eplora-Flowers-$VERSION.apk"
+          (cd dist && sha256sum "Eplora-Flowers-$VERSION.apk" | tee "Eplora-Flowers-$VERSION.apk.sha256")
+          {
+            echo "### Eplora Flowers $VERSION"
+            echo "- Penandatanganan: $SIGNING_MODE"
+            echo "- Sidik jari sertifikat (SHA-256): \`$CERT\`"
+            echo "- Sidik jari ini harus **sama** di setiap build agar APK bisa diperbarui di atas versi lama tanpa uninstall."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload signed APK
         uses: actions/upload-artifact@v4
         with:
-          name: eplora-flowers-debug-apk
-          path: ${{ env.PROJECT_DIR }}/app/build/outputs/apk/debug/app-debug.apk
+          name: eplora-flowers-apk
+          path: dist/*
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 30
